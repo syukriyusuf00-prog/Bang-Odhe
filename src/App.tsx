@@ -59,11 +59,46 @@ import { PhotoCropEditorModal } from './components/PhotoCropEditorModal';
 import { ReviewSection } from './components/ReviewSection';
 
 const VISIT_SESSION_KEY = 'gizisync_visit_counted_v1';
+const VISIT_COOLDOWN_KEY = 'gizisync_visit_cooldown_v1';
+const VISIT_COOLDOWN_MS = 15 * 60 * 1000;
 const HERO_DEFAULT_IMAGE = '/assets/gizisync-hero-portrait.png';
 const LOGO_IMAGE = '/assets/gizisync-logo.png';
 
 // Shares a single visit-recording promise across React StrictMode double-mounts
 let visitRecordPromise: Promise<boolean> | null = null;
+let firestoreWritePausedForQuota = false;
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  const message =
+    err instanceof Error ? err.message : String((err as { message?: unknown }).message ?? '');
+  return (
+    code === 'resource-exhausted' ||
+    message.includes('resource-exhausted') ||
+    message.includes('Quota limit exceeded') ||
+    message.includes('Quota exceeded')
+  );
+}
+
+function hasRecentBrowserVisit(): boolean {
+  try {
+    const raw = window.localStorage.getItem(VISIT_COOLDOWN_KEY);
+    if (!raw) return false;
+    const lastTs = Number(raw);
+    return Number.isFinite(lastTs) && Date.now() - lastTs < VISIT_COOLDOWN_MS;
+  } catch {
+    return false;
+  }
+}
+
+function markBrowserVisitTimestamp(): void {
+  try {
+    window.localStorage.setItem(VISIT_COOLDOWN_KEY, String(Date.now()));
+  } catch {
+    // Ignore private mode / restricted iframe storage errors
+  }
+}
 
 const MEDIA_SLOT_IDS: MediaSlotId[] = [
   'hero_portrait',
@@ -224,9 +259,15 @@ export default function App() {
 
     const recordVisit = async () => {
       try {
-        const alreadyCounted = safeGetSessionStorage(VISIT_SESSION_KEY);
-        if (alreadyCounted === '1') {
+        const alreadyCounted =
+          safeGetSessionStorage(VISIT_SESSION_KEY) === '1' || hasRecentBrowserVisit();
+        if (alreadyCounted) {
+          safeSetSessionStorage(VISIT_SESSION_KEY, '1');
           if (!cancelled) setVisitRecorded(true);
+          return;
+        }
+
+        if (firestoreWritePausedForQuota) {
           return;
         }
 
@@ -249,7 +290,10 @@ export default function App() {
                     giziSeimbangClicks: 0,
                     updatedAt: serverTimestamp(),
                   });
-                } catch {
+                } catch (createErr) {
+                  if (isQuotaExceededError(createErr)) {
+                    throw createErr;
+                  }
                   // Another visitor initialized the singleton concurrently; increment atomically
                   await updateDoc(metricsRef, {
                     totalVisits: increment(1),
@@ -261,8 +305,15 @@ export default function App() {
               }
             }
             safeSetSessionStorage(VISIT_SESSION_KEY, '1');
+            markBrowserVisitTimestamp();
             return true;
           })().catch((err) => {
+            if (isQuotaExceededError(err)) {
+              firestoreWritePausedForQuota = true;
+              safeSetSessionStorage(VISIT_SESSION_KEY, '1');
+              markBrowserVisitTimestamp();
+              return false;
+            }
             visitRecordPromise = null;
             handleFirestoreError(err, OperationType.WRITE, 'site_metrics/visitors', {
               rethrow: false,
@@ -276,6 +327,10 @@ export default function App() {
           setVisitRecorded(true);
         }
       } catch (err) {
+        if (isQuotaExceededError(err)) {
+          firestoreWritePausedForQuota = true;
+          return;
+        }
         handleFirestoreError(err, OperationType.WRITE, 'site_metrics/visitors', {
           rethrow: false,
         });
@@ -404,6 +459,7 @@ export default function App() {
   );
 
   const handleRecordAppClick = async (clickField: AppClickField) => {
+    if (firestoreWritePausedForQuota) return;
     const metricsRef = doc(db, 'site_metrics', 'visitors');
     try {
       try {
@@ -412,6 +468,10 @@ export default function App() {
           updatedAt: serverTimestamp(),
         });
       } catch (updateErr) {
+        if (isQuotaExceededError(updateErr)) {
+          firestoreWritePausedForQuota = true;
+          return;
+        }
         const code = (updateErr as { code?: string })?.code;
         if (code === 'not-found') {
           try {
@@ -423,8 +483,11 @@ export default function App() {
               giziSeimbangClicks: 0,
               updatedAt: serverTimestamp(),
             });
-          } catch {
-            // Concurrently initialized
+          } catch (createErr) {
+            if (isQuotaExceededError(createErr)) {
+              firestoreWritePausedForQuota = true;
+              return;
+            }
           }
           await updateDoc(metricsRef, {
             [clickField]: increment(1),
@@ -435,6 +498,10 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (isQuotaExceededError(err)) {
+        firestoreWritePausedForQuota = true;
+        return;
+      }
       handleFirestoreError(err, OperationType.UPDATE, 'site_metrics/visitors', {
         rethrow: false,
       });
@@ -494,6 +561,12 @@ export default function App() {
         });
         showToast('Foto presisi berhasil disimpan dan dipublikasikan ke seluruh pengunjung.');
       } catch (err) {
+        if (isQuotaExceededError(err)) {
+          firestoreWritePausedForQuota = true;
+          throw new Error(
+            'Kuota penulisan harian database sedang penuh dan akan reset otomatis besok.'
+          );
+        }
         handleFirestoreError(err, OperationType.WRITE, `media_slots/${config.slotId}`, {
           rethrow: false,
         });
@@ -548,6 +621,12 @@ export default function App() {
         createdAt: serverTimestamp(),
       });
     } catch (err) {
+      if (isQuotaExceededError(err)) {
+        firestoreWritePausedForQuota = true;
+        throw new Error(
+          'Kuota penulisan harian database sedang penuh dan akan reset otomatis besok. Silakan coba kembali nanti.'
+        );
+      }
       handleFirestoreError(err, OperationType.CREATE, `reviews/${newDocRef.id}`, {
         rethrow: false,
       });

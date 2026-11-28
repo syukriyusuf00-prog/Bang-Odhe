@@ -102,8 +102,8 @@ export const APPLICATION_CATALOG: ApplicationEntry[] = [
     name: 'SISPERMBG',
     targetKey: 'SISPERMBG',
     clickField: 'sispermbgClicks',
-    url: 'https://e-gizi-mu.vercel.app/',
-    displayHost: 'e-gizi-mu.vercel.app',
+    url: 'https://e-mbg.vercel.app/',
+    displayHost: 'e-mbg.vercel.app',
     category: 'Perencanaan Menu & Gizi',
     description:
       'Sistem Perencanaan Menu dan Pengelolaan Makanan Bergizi untuk mempercepat perhitungan kebutuhan zat gizi, penyusunan siklus menu, serta dokumentasi operasional layanan gizi.',
